@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Adaptive RAG · Use it · Tang Jiayi</title>
+<link rel="stylesheet" href="../assets/base.css">
+<style>
+[hidden]{display:none!important}
+.replay .msg.tool{font:inherit;font-size:15px;line-height:1.5}
+.msg .q{font-size:16px}
+.msg .meta{display:block;margin-top:6px;font-size:13px;color:var(--mut)}
+.msg .plain{margin:10px 0 0;padding-top:8px;border-top:1px dashed var(--line);font-size:14px;color:var(--mut)}
+.msg.block .plain,.msg.ok .plain,.msg.agent .plain{color:inherit;opacity:.82;border-top-color:rgba(0,0,0,.14)}
+.msg .big{font-size:22px;font-weight:700;letter-spacing:-.01em;line-height:1.25;margin:2px 0 6px}
+.msg .row{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;margin-top:4px}
+.msg .reason{font-family:var(--mono);font-size:13.5px}
+.msg ol,.msg ul{margin:6px 0 0;padding-left:22px}
+.msg li{margin:5px 0}
+.msg ul.cites{list-style:none;padding-left:0;font-size:14px}
+.psg{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:8px 0 0;background:var(--soft)}
+.psg .top{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;font-size:13.5px}
+.psg .num{font-family:var(--mono);font-weight:700}
+.psg .src{font-weight:600}
+.psg .by{color:var(--mut)}
+.psg .score{margin-left:auto;font-family:var(--mono);font-size:13px;color:var(--mut);white-space:nowrap}
+.psg .txt{margin:4px 0 0;font-size:14px;color:var(--mut)}
+.stats{display:flex;flex-wrap:wrap;gap:10px 28px;margin-top:4px}
+.stats div{font-size:13.5px}
+.stats b{display:block;font-size:20px;line-height:1.2;font-variant-numeric:tabular-nums}
+.caption{font-size:13px;color:var(--mut);margin:12px 0 0;max-width:860px}
+ol.steps pre{margin:8px 0 2px}
+ol.steps li{margin-bottom:16px}
+@media(max-width:640px){.msg{max-width:100%}.psg .score{margin-left:0}}
+</style>
+</head>
+<body>
+<header class="site"><div class="wrap">
+  <a class="brand" href="../index.html">Tang Jiayi <span>· Projects</span></a>
+  <nav class="projects" aria-label="Projects">
+    <a href="../ecom/index.html">E-commerce agent</a>
+    <a href="../rag/index.html" aria-current="true">Adaptive RAG</a>
+    <a href="../trustgate/index.html">TrustGate</a>
+    <a href="https://music-agent-composer.onrender.com" target="_blank" rel="noopener">Music composer ↗</a>
+  </nav>
+</div></header>
+
+<main>
+<div class="hero"><div class="wrap">
+  <p class="eyebrow">Document question answering · RAG written from scratch</p>
+  <h1>Document Q&amp;A that decides, for each question, whether to search once, split it up, or refuse.</h1>
+  <p class="lede">One search cannot answer a question that needs facts from several articles, and running the heavy path on every question wastes LLM calls.</p>
+  <div class="figs">
+    <div class="fig"><div class="n">0.983</div><div class="l">Recall@5 with hybrid search + rerank on 2,000 SQuAD questions (BM25 alone: 0.929)</div></div>
+    <div class="fig"><div class="n">0.695</div><div class="l">answer accuracy on 200 MultiHop-RAG questions when hard questions are split up (one search for all: 0.455)</div></div>
+    <div class="fig"><div class="n">−19%</div><div class="l">LLM calls with the rule router, at the same accuracy as always splitting</div></div>
+    <div class="fig"><div class="n">390+</div><div class="l">automated tests. No LangChain, no LlamaIndex</div></div>
+  </div>
+  <nav class="tabs" aria-label="Pages"><a href="index.html" aria-current="page">1 · Use it</a><a href="how.html">2 · How it works</a></nav>
+</div></div>
+
+<section id="demo"><div class="wrap">
+  <h2>See it work</h2>
+  <p class="sub">This is a replay of recorded runs, not a live system. Pick a question, then step through what the pipeline did with it.</p>
+  <div class="chips" id="chips" role="group" aria-label="Example questions"></div>
+  <div class="replay" id="replay" aria-live="polite"></div>
+  <div class="controls">
+    <button class="btn" id="next" type="button">Next step</button>
+    <button class="btn ghost" id="play" type="button">Play</button>
+    <button class="btn ghost" id="reset" type="button">Reset</button>
+    <span class="count" id="count"></span>
+  </div>
+  <p class="caption">Source: per-question traces recorded during the evaluation run (<code>python -m ragqa.eval_adaptive</code>, system "adaptive-rule", answers by Claude Haiku), saved in <code>data/adaptive/adaptive.traces.jsonl</code>. Passage text comes from the local index and is cut short with "…". Questions, routes, sub-questions, scores, answers, tokens and times are shown as recorded. Times include search on a busy laptop CPU plus the recorded wait for each LLM call.</p>
+</div></section>
+
+<section><div class="wrap">
+  <h2>What to notice</h2>
+  <p class="sub">Three things the replay shows.</p>
+  <div class="grid3">
+    <div class="card">
+      <h3>The route fits the question</h3>
+      <p>The simple question used 1 search and 1 LLM call. The hard one used 3 searches and 2 calls. The out-of-corpus one used none. Over 200 MultiHop-RAG questions the rule router needed 1.62 LLM calls per question; always splitting needed 2.00, with the same accuracy (0.695).</p>
+    </div>
+    <div class="card">
+      <h3>Every answer points to its passages</h3>
+      <p>The model must return passage numbers with its answer. The code keeps only numbers that were really given to the model. In the multi-hop example, the four cited passages come from the two outlets named in the question.</p>
+    </div>
+    <div class="card">
+      <h3>It says no instead of guessing</h3>
+      <p>50 of the 200 questions have no answer in the corpus. All 50 were refused. The rule router stopped 38 of them before any search; the other 12 were refused by the answer step after searching.</p>
+    </div>
+  </div>
+</div></section>
+
+<section><div class="wrap">
+  <h2>Run it yourself</h2>
+  <p class="sub">Needs <code>uv</code> and Python 3.12 or later. Steps 1 to 4 need no API key.</p>
+  <ol class="steps">
+    <li>Clone and install.
+<pre>git clone https://github.com/Ala-Tang/rag-docqa.git
+cd rag-docqa
+uv sync</pre></li>
+    <li>Download the data and build the index (SQuAD dev set 4.9 MB, two ONNX models about 159 MB; embedding takes about 2.5 minutes on CPU).
+<pre>uv run python -m ragqa.download
+uv run python -m ragqa.build_index</pre></li>
+    <li>Ask a question from the command line. Without an API key the answer comes from the offline extractive baseline.
+<pre>uv run python -m ragqa "Who discovered oxygen?" --rerank</pre></li>
+    <li>Start the HTTP API, then open <code>http://127.0.0.1:8765</code> for the browser page or <code>/docs</code> for the API docs. Run the tests with <code>uv run pytest</code>.
+<pre>uv run uvicorn ragqa.api:app --port 8765</pre></li>
+    <li>Live version of the replay above (adaptive routing with Claude). Put <code>ANTHROPIC_API_KEY</code> in a <code>.env</code> file, place the MultiHop-RAG files (<code>corpus.json</code>, <code>MultiHopRAG.json</code>) in <code>data/multihoprag/</code>, then:
+<pre>uv run python -m ragqa.multihop_data --build
+uv run --env-file .env python -m ragqa.web      # http://localhost:8003</pre>
+    </li>
+  </ol>
+  <div class="note">The live adaptive demo server (<code>ragqa/web.py</code>) is in my local copy and is not pushed to GitHub yet. Everything else above is in the public repository.</div>
+</div></section>
+</main>
+
+<footer class="site"><div class="wrap">Built by Tang Jiayi · <a href="https://github.com/Ala-Tang/rag-docqa">Source on GitHub</a> · Numbers come from the result files in the repository.</div></footer>
+
+<script>
+(function () {
+  var DATA = [
+ {
+  "chip": "Simple question (single-hop)",
+  "corpus": "Corpus: 2,067 Wikipedia paragraphs (SQuAD v1.1 dev set).",
+  "question": "What was Tesla's brother's name?",
+  "route": "single",
+  "reason": "short question without multi-hop cues",
+  "subs": [],
+  "context_n": 6,
+  "passages": [
+   {
+    "source": "Wikipedia",
+    "date": "",
+    "title": "Nikola Tesla",
+    "n": 1,
+    "snippet": "Tesla was the fourth of five children. He had an older brother named Dane and three sisters, Milka, Angelina and Marica. Dane was killed in a horse-riding…",
+    "score": 5.3408,
+    "by": null,
+    "cited": true
+   },
+   {
+    "source": "Wikipedia",
+    "date": "",
+    "title": "Nikola Tesla",
+    "n": 2,
+    "snippet": "Nikola Tesla (Serbian Cyrillic: Никола Тесла; 10 July 1856 – 7 January 1943) was a Serbian American inventor, electrical engineer, mechanical engineer…",
+    "score": 0.7681,
+    "by": null,
+    "cited": false
+   },
+   {
+    "source": "Wikipedia",
+    "date": "",
+    "title": "Nikola Tesla",
+    "n": 3,
+    "snippet": "Tesla was born on 10 July [O.S. 28 June] 1856 into a Serb family in the village of Smiljan, Austrian Empire (modern-day Croatia). His father, Milutin Tesla…",
+    "score": 0.337,
+    "by": null,
+    "cited": false
+   }
+  ],
+  "answer": "Dane",
+  "refused": false,
+  "refusal_reason": null,
+  "citations": [
+   {
+    "source": "Wikipedia",
+    "date": "",
+    "title": "Nikola Tesla",
+    "n": 1
+   }
+  ],
+  "gold": "Dane",
+  "api_calls": 1,
+  "searches": 1,
+  "input_tokens": 1836,
+  "output_tokens": 27,
+  "latency_ms": 2353.5155000863597,
+  "notes": {
+   "router": "The router is a short list of rules, not an LLM. This question is short and has no comparison or time words, so one search is enough.",
+   "retrieve": "One hybrid search: keyword search (BM25) and vector search, merged by rank. Then a cross-encoder re-scored the top 20. 6 passages went to the model; the top 3 are shown. The score is the cross-encoder score: higher is better, and it is not a probability.",
+   "answer": "Claude Haiku answered from the passages only and cited passage [1]. The code drops any citation number that was not given to the model.",
+   "trace": "1 LLM call, for the answer. The search took 1,327 ms and the LLM call 1,026 ms."
+  }
+ },
+ {
+  "chip": "Needs several articles (multi-hop)",
+  "corpus": "Corpus: 609 English news articles from late 2023 (MultiHop-RAG).",
+  "question": "Who is the individual alleged to have built a successful crypto exchange on falsehoods, convinced a former Jane Street colleague to join his ventures, and is accused by the prosecution of committing fraud for personal gain, as reported by both Fortune and TechCrunch?",
+  "route": "multi",
+  "reason": "names 2 sources",
+  "subs": [
+   "Who is the individual alleged to have built a successful crypto exchange on falsehoods and accused by prosecutors of fraud for personal gain, as reported by Fortune and TechCrunch?",
+   "Which former Jane Street colleague was convinced to join the ventures of the crypto exchange founder accused of fraud, as reported by Fortune and TechCrunch?"
+  ],
+  "context_n": 8,
+  "passages": [
+   {
+    "source": "Fortune",
+    "date": "2023-10-04",
+    "title": "Is Sam Bankman-Fried a bad ‘man’ or a good ‘boy’? Lawyers swap opening statements before first witnesses take the stand",
+    "n": 1,
+    "snippet": "“One year ago, it looked like the defendant was on the top of the world,” began Thane Rehn, a prosecutor for the government, in…",
+    "score": -0.0855,
+    "by": "the original question",
+    "cited": true
+   },
+   {
+    "source": "The Verge",
+    "date": "2023-10-28",
+    "title": "The jury finally hears from Sam Bankman-Fried",
+    "n": 2,
+    "snippet": "Sam Bankman-Fried, the founder of failed cryptocurrency exchange FTX, has been found guilty on seven counts including charges of…",
+    "score": 1.9809,
+    "by": "sub-question 1",
+    "cited": false
+   },
+   {
+    "source": "The Verge",
+    "date": "2023-10-10",
+    "title": "Sam Bankman-Fried was a terrible boyfriend",
+    "n": 3,
+    "snippet": "Sam Bankman-Fried, the founder of failed cryptocurrency exchange FTX, is on trial for seven counts of wire fraud and conspiracy.…",
+    "score": 0.5178,
+    "by": "sub-question 2",
+    "cited": false
+   }
+  ],
+  "answer": "Sam Bankman-Fried",
+  "refused": false,
+  "refusal_reason": null,
+  "citations": [
+   {
+    "source": "Fortune",
+    "date": "2023-10-04",
+    "title": "Is Sam Bankman-Fried a bad ‘man’ or a good ‘boy’? Lawyers swap opening statements before first witnesses take the stand",
+    "n": 1
+   },
+   {
+    "source": "Fortune",
+    "date": "2023-10-04",
+    "title": "Is Sam Bankman-Fried a bad ‘man’ or a good ‘boy’? Lawyers swap opening statements before first witnesses take the stand",
+    "n": 4
+   },
+   {
+    "source": "TechCrunch",
+    "date": "2023-10-06",
+    "title": "SBF Trial: The latest updates from the FTX collapse’s courtroom drama",
+    "n": 7
+   },
+   {
+    "source": "TechCrunch",
+    "date": "2023-10-02",
+    "title": "SBF, riding high on FTX, reportedly offered $5B to Trump to cancel President re-run",
+    "n": 8
+   }
+  ],
+  "gold": "Sam Bankman-Fried",
+  "api_calls": 2,
+  "searches": 3,
+  "input_tokens": 5469,
+  "output_tokens": 175,
+  "latency_ms": 9392.77359994594,
+  "notes": {
+   "router": "The question names two news outlets, Fortune and TechCrunch. The answer is probably spread over several articles, so the router picks the multi-hop route.",
+   "decompose": "Claude Haiku split the question into 2 search questions. Each one stands alone and repeats the names it needs. This was 1 LLM call: 498 tokens in, 131 out.",
+   "retrieve": "3 searches: the original question and each sub-question, 4 passages each. The lists are merged in turns and duplicates are removed, so every search gets its best hit in. 8 passages went to the model; the first 3 are shown.",
+   "answer": "The 4 cited passages come from Fortune and TechCrunch, the two outlets in the question. In the recorded \"always single-hop\" run, one search was not enough: the system gave no answer to this question.",
+   "trace": "2 LLM calls: one to split the question, one to answer. The 3 searches took 6,389 ms and the 2 LLM calls 3,001 ms."
+  }
+ },
+ {
+  "chip": "Not in the corpus (refuse)",
+  "corpus": "Corpus: 609 English news articles from late 2023 (MultiHop-RAG).",
+  "question": "Considering the recent developments reported by The Guardian regarding the new transportation policy in Berlin and the economic forecast for the city's tech industry from Bloomberg, which single letter represents both the initial of the minister responsible for introducing the transportation policy and the CEO of the tech startup predicted to be the most successful in Berlin's growing tech sector this year?",
+  "route": "refuse",
+  "reason": "names outlet(s) not in the corpus: Bloomberg",
+  "subs": [],
+  "context_n": 0,
+  "passages": [],
+  "answer": "",
+  "refused": true,
+  "refusal_reason": "router",
+  "citations": [],
+  "gold": "Insufficient information.",
+  "api_calls": 0,
+  "searches": 0,
+  "input_tokens": 0,
+  "output_tokens": 0,
+  "latency_ms": 2.6735999854281545,
+  "notes": {
+   "router": "The question asks about a Bloomberg report. The corpus has no Bloomberg articles, so the router stops here. No search and no LLM call.",
+   "answer": "The system returns no answer instead of guessing. That matches the dataset, which marks this question as not answerable.",
+   "trace": "0 LLM calls and 0 tokens. In the recorded \"always single-hop\" run this question was also refused, but only after 1 LLM call and 2,408 ms."
+  }
+ }
+];
+
+  var replay = document.getElementById('replay');
+  var chips = document.getElementById('chips');
+  var nextBtn = document.getElementById('next');
+  var playBtn = document.getElementById('play');
+  var resetBtn = document.getElementById('reset');
+  var count = document.getElementById('count');
+  var cur = 0, shown = 1, nodes = [], timer = null;
+
+  function h(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = text;
+    return e;
+  }
+  function add(parent) {
+    for (var i = 1; i < arguments.length; i++) if (arguments[i]) parent.appendChild(arguments[i]);
+    return parent;
+  }
+  function num(n) { return Math.round(n).toLocaleString('en-US'); }
+  function where(p) { return p.source + (p.date ? ' · ' + p.date : '') + ' · ' + p.title; }
+
+  var ROUTES = {
+    single: ['single-hop: search once', 'tag acc'],
+    multi: ['multi-hop: split into sub-questions', 'tag acc'],
+    refuse: ['refuse: do not search', 'tag bad']
+  };
+
+  function passage(p) {
+    var box = h('div', 'psg');
+    var top = add(h('div', 'top'), h('span', 'num', '[' + p.n + ']'), h('span', 'src', where(p)));
+    if (p.cited) top.appendChild(h('span', 'tag ok', 'cited'));
+    top.appendChild(h('span', 'score', 'score ' + p.score.toFixed(4)));
+    add(box, top);
+    if (p.by) box.appendChild(h('div', 'by', 'top hit for: ' + p.by));
+    box.appendChild(h('p', 'txt', p.snippet));
+    return box;
+  }
+
+  function build(ex) {
+    var out = [];
+
+    var q = add(h('div', 'msg user'), h('span', 'who', 'Question'), h('span', 'q', ex.question), h('span', 'meta', ex.corpus));
+    out.push(q);
+
+    var r = h('div', ex.route === 'refuse' ? 'msg block' : 'msg tool');
+    add(r, h('span', 'who', 'Router · rules, no LLM call'));
+    add(r, add(h('div', 'row'), h('span', ROUTES[ex.route][1], ROUTES[ex.route][0]), h('span', 'reason', 'reason: "' + ex.reason + '"')));
+    add(r, h('p', 'plain', ex.notes.router));
+    out.push(r);
+
+    if (ex.subs.length) {
+      var d = add(h('div', 'msg tool'), h('span', 'who', 'Sub-questions · Claude Haiku'));
+      var ol = h('ol');
+      ex.subs.forEach(function (s) { ol.appendChild(h('li', null, s)); });
+      add(d, ol, h('p', 'plain', ex.notes.decompose));
+      out.push(d);
+    }
+
+    if (ex.passages.length) {
+      var p = add(h('div', 'msg tool'), h('span', 'who', 'Retrieved passages · top 3 of ' + ex.context_n));
+      ex.passages.forEach(function (x) { p.appendChild(passage(x)); });
+      add(p, h('p', 'plain', ex.notes.retrieve));
+      out.push(p);
+    }
+
+    var a;
+    if (ex.refused) {
+      a = add(h('div', 'msg block'), h('span', 'who', 'Answer'), h('div', 'big', 'No answer (refused)'),
+        h('div', 'reason', 'refusal_reason: "' + ex.refusal_reason + '"'));
+    } else {
+      a = add(h('div', 'msg agent'), h('span', 'who', 'Answer'), h('div', 'big', ex.answer));
+      var ul = h('ul', 'cites');
+      ex.citations.forEach(function (c) { ul.appendChild(h('li', null, '[' + c.n + '] ' + where(c))); });
+      add(a, h('div', null, 'Citations:'), ul);
+    }
+    add(a, h('div', 'meta', 'Reference answer in the dataset: ' + ex.gold), h('p', 'plain', ex.notes.answer));
+    out.push(a);
+
+    var t = add(h('div', 'msg ok'), h('span', 'who', 'Trace summary'));
+    var stats = h('div', 'stats');
+    [[String(ex.api_calls), 'LLM calls'], [String(ex.searches), 'searches'],
+     [num(ex.input_tokens) + ' / ' + num(ex.output_tokens), 'tokens in / out'], [num(ex.latency_ms) + ' ms', 'total time']
+    ].forEach(function (s) { stats.appendChild(add(h('div'), h('b', null, s[0]), document.createTextNode(s[1]))); });
+    add(t, stats, h('p', 'plain', ex.notes.trace));
+    out.push(t);
+    return out;
+  }
+
+  function stop() { if (timer) { clearInterval(timer); timer = null; } }
+  function update() {
+    nodes.forEach(function (n, i) { n.hidden = i >= shown; });
+    count.textContent = 'Step ' + shown + ' of ' + nodes.length;
+    nextBtn.disabled = shown >= nodes.length;
+    playBtn.textContent = timer ? 'Pause' : 'Play';
+  }
+  function next() {
+    if (shown < nodes.length) {
+      shown++;
+      if (shown >= nodes.length) stop();
+      update();
+      nodes[shown - 1].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    } else { stop(); update(); }
+  }
+  function select(i) {
+    stop();
+    cur = i;
+    nodes = build(DATA[i]);
+    replay.textContent = '';
+    nodes.forEach(function (n) { replay.appendChild(n); });
+    shown = 1;
+    Array.prototype.forEach.call(chips.children, function (c, k) { c.setAttribute('aria-pressed', k === i ? 'true' : 'false'); });
+    update();
+  }
+
+  DATA.forEach(function (ex, i) {
+    var b = h('button', 'chip', ex.chip);
+    b.type = 'button';
+    b.addEventListener('click', function () { select(i); });
+    chips.appendChild(b);
+  });
+  nextBtn.addEventListener('click', function () { stop(); next(); });
+  playBtn.addEventListener('click', function () {
+    if (timer) { stop(); update(); return; }
+    if (shown >= nodes.length) shown = 1;
+    timer = setInterval(next, 1600);
+    update();
+  });
+  resetBtn.addEventListener('click', function () { stop(); shown = 1; update(); });
+  if (DATA.length) select(0);
+})();
+</script>
+</body>
+</html>

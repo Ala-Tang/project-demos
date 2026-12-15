@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E-commerce agent harness · How it works · Tang Jiayi</title>
+<link rel="stylesheet" href="../assets/base.css">
+<style>
+  .hero{padding-bottom:0}
+  .flownote{color:var(--mut);font-size:15px;margin:16px 0 0;max-width:860px}
+  .module h3{margin-top:0}
+  .module pre{margin-top:10px}
+  .module .lbl{font-size:13.5px;color:var(--mut);margin:12px 0 0}
+  h3.t{margin:30px 0 4px}
+  h3.t:first-of-type{margin-top:8px}
+  .how{color:var(--mut);font-size:14.5px;margin:10px 0 0;max-width:860px}
+  ul.limits{margin:0;padding-left:22px;max-width:880px}
+  ul.limits li{margin:0 0 12px}
+  .bars{max-width:780px;margin-top:10px}
+  .bars .bar{grid-template-columns:minmax(150px,14em) minmax(0,1fr) 5.2em}
+  @media(max-width:560px){.bars .bar{grid-template-columns:minmax(0,1fr) 4.6em}.bars .bar .track{grid-column:1 / -1;grid-row:2}}
+</style>
+</head>
+<body>
+
+<header class="site"><div class="wrap">
+  <a class="brand" href="../index.html">Tang Jiayi <span>· Projects</span></a>
+  <nav class="projects" aria-label="Projects">
+    <a href="../ecom/index.html" aria-current="true">E-commerce agent</a>
+    <a href="../rag/index.html">Adaptive RAG</a>
+    <a href="../trustgate/index.html">TrustGate</a>
+    <a href="https://music-agent-composer.onrender.com" target="_blank" rel="noopener">Music composer ↗</a>
+  </nav>
+</div></header>
+
+<div class="hero"><div class="wrap">
+  <p class="eyebrow">Agent harness · evaluated on τ²-bench retail</p>
+  <h1>How the harness decides what runs</h1>
+  <p class="lede">Every reply from the model passes through fixed checks in Python before any tool call reaches the store. The model and its system prompt are the same as in τ²-bench's built-in agent.</p>
+  <nav class="tabs" aria-label="Pages"><a href="index.html">1 · Use it</a><a href="how.html" aria-current="page">2 · How it works</a></nav>
+</div></div>
+
+<main>
+<section id="pipeline"><div class="wrap">
+  <h2>The pipeline</h2>
+  <p class="sub">One turn of the agent, from an incoming message to a tool call that is either executed or sent back.</p>
+  <div class="flow">
+    <div class="node"><b>1 · Receive</b><span>Log the customer or tool message to the trace. Rewrite raw tool errors as structured JSON.</span></div>
+    <div class="node"><b>2 · Manage context</b><span>Over 2,500 estimated tokens: replace early turns with a structured memory. Keep the last 8 messages as they are.</span></div>
+    <div class="node"><b>3 · Call the model</b><span>Same model and prompt as the built-in agent. Transient API errors are retried, up to 4 times.</span></div>
+    <div class="node key"><b>4 · Check the tool call</b><span>Schema, then the call budget (30), then loop detection.</span></div>
+    <div class="node gate"><b>5 · Confirmation guardrail</b><span>Write tools only: a clear yes from the customer, and the order ID in the agent's last message.</span></div>
+    <div class="node"><b>6 · Execute or feed back</b><span>Pass: τ²-bench runs the tool. Block: the reason returns to the model as the tool result.</span></div>
+  </div>
+  <p class="flownote">After a block the model can try again in the same turn. After 4 blocked attempts the harness sets <code>tool_choice="none"</code>, so the model has to reply to the customer in text. The 7 write tools are the cancel, return, exchange and modify tools (items, address, payment method, and the customer's default address).</p>
+</div></section>
+
+<section id="code"><div class="wrap">
+  <h2>Key code modules</h2>
+  <p class="sub">Excerpts are copied from the source files. Cut lines are marked <code># ...</code>. The source comments are in Chinese and are cut.</p>
+
+  <div class="module">
+    <div class="file"><span>src/ecom_harness/guardrail.py</span><a href="https://github.com/Ala-Tang/ecom-agent-harness/blob/main/src/ecom_harness/guardrail.py">View on GitHub</a></div>
+    <p>Decides whether a write may run. It tests the customer's latest message with fixed regular expressions: the message must contain an affirmative word and must not start with a refusal or a hesitation (no, wait, actually). Then it takes the agent's last plain message before that and requires the order ID in it (for an address change, also the zip code). No model call is involved, so the same input always gives the same answer and the rule can be unit-tested.</p>
+<pre data-file="src/ecom_harness/guardrail.py">AFFIRMATIVE_RE = re.compile(
+    r"\b(yes|yeah|yep|yup|confirm(?:ed|s)?|i confirm|proceed|go ahead|sure|correct|"
+    r"that'?s right|that is right|please do|do it|ok(?:ay)?|sounds good|absolutely|"
+    r"definitely|affirmative|let'?s do it|please go ahead)\b",
+    re.IGNORECASE,
+)
+NEGATIVE_START_RE = re.compile(
+    r"^\W*(no(?!\s+longer)|nope|not yet|wait|hold on|hang on|actually|don'?t|do not|stop|cancel that)\b",
+    re.IGNORECASE,
+)
+# ...
+    summary = history[summary_idx].content or ""
+    missing = [x for x in required_identifiers(tool_name, args) if _norm(x) not in _norm(summary)]
+    if missing:
+        return GuardrailDecision(
+            False,
+            "Your last message to the customer (the one they replied 'yes' to) did not mention "
+            f"{missing}, so the confirmation does not cover this action.",
+        )
+    return GuardrailDecision(True, "confirmed", confirmation_text=user_text, summary_text=summary)</pre>
+    <p class="lbl">The last block is the end of <code>check_write_confirmation</code>. Its error text is the reason shown in the replay on page 1.</p>
+  </div>
+
+  <div class="module">
+    <div class="file"><span>src/ecom_harness/agent.py</span><a href="https://github.com/Ala-Tang/ecom-agent-harness/blob/main/src/ecom_harness/agent.py">View on GitHub</a></div>
+    <p>The turn loop. If any tool call in a reply is blocked, none of the calls in that reply run. Each blocked call gets a structured reason as its tool result, and the model tries again in the same turn. These internal messages stay in the agent's own state, so τ²-bench scores only the calls that were really executed.</p>
+<pre data-file="src/ecom_harness/agent.py">for attempt in range(self.config.max_inner_attempts + 1):
+    force_text = attempt == self.config.max_inner_attempts
+    reply = self._call_llm(state, turn_calls, force_text=force_text)
+    # ...
+    if not reply.tool_calls:
+        return self._finish(reply, state, turn_calls, turn_blocks)
+    decisions = self._check_tool_calls(reply, state)
+    if all(d is None for d in decisions):
+        # ...
+        return self._finish(reply, state, turn_calls, turn_blocks)
+    # ...
+    state.messages.append(reply)
+    for tc, d in zip(reply.tool_calls, decisions):
+        if d is None:
+            content = '{"error": "NOT_EXECUTED", "reason": "Another tool call in the same message was blocked. Make one tool call at a time."}'
+        else:
+            kind, content = d
+            state.stats[f"blocks_{kind}"] += 1
+            turn_blocks.append({"kind": kind, "tool": tc.name})
+            self.trace.log("block", kind=kind, tool=tc.name, args=tc.arguments, detail=content)
+        state.messages.append(
+            ToolMessage(id=tc.id, role="tool", content=content, requestor="assistant", error=True)
+        )</pre>
+    <p class="lbl">From <code>HarnessAgent.generate_next_message</code>.</p>
+  </div>
+
+  <div class="module">
+    <div class="file"><span>src/ecom_harness/tool_policy.py</span><a href="https://github.com/Ala-Tang/ecom-agent-harness/blob/main/src/ecom_harness/tool_policy.py">View on GitHub</a></div>
+    <p>Checks that run on every call, before the guardrail: the tool exists and the arguments match its schema, the conversation is under its budget of 30 executed calls, and the call is not a repeat. The same file wraps raw tool errors in structured JSON with a hint on what to do next. In the recorded runs the budget, loop and schema checks fired 0 times, so they are covered by offline unit tests only.</p>
+<pre data-file="src/ecom_harness/tool_policy.py"># ...
+if self.executed &gt;= self.max_tool_calls:
+    return PolicyDecision(
+        False, "budget", f"Tool-call budget of {self.max_tool_calls} reached."
+    )
+# ...
+key = call_key(name, args)
+if key == self.last_key and not self.user_spoke_since_last:
+    return PolicyDecision(
+        False, "loop", "Identical to the previous tool call with no new customer input."
+    )
+if self.counts.get(key, 0) &gt;= self.max_identical_calls:
+    return PolicyDecision(
+        False,
+        "loop",
+        f"This exact call has already been executed {self.counts[key]} times.",
+    )
+return PolicyDecision(True)</pre>
+    <p class="lbl">From <code>ToolCallPolicy.check</code>.</p>
+  </div>
+
+  <div class="module">
+    <div class="file"><span>src/ecom_harness/memory.py</span><a href="https://github.com/Ala-Tang/ecom-agent-harness/blob/main/src/ecom_harness/memory.py">View on GitHub</a></div>
+    <p>Context compression without a second model call. When the estimated prompt goes over budget, early turns are replaced by a summary that fixed rules extract from the tool results: verified identity, orders seen, writes already done, blocked actions, the customer's own words, and the question that is still waiting for an answer. The cut always lands on a customer message, so a tool call is never separated from its result.</p>
+<pre data-file="src/ecom_harness/memory.py">lines = [MEMORY_HEADER, ""]
+lines.append("## Identity")
+lines.append(
+    f"- Verified via lookup tool: user_id={verified_user}" if verified_user
+    else "- NOT yet verified (must authenticate via email or name+zip before acting)."
+)
+lines += [f"- {x}" for x in user_profile]
+lines.append("## Orders seen")
+lines += [f"- {oid}: {desc}" for oid, desc in orders.items()] or ["- (none)"]
+lines.append("## Products looked up")
+lines += [f"- product_id={pid} {desc}" for pid, desc in products.items()] or ["- (none)"]
+lines.append("## Write actions already executed (do not repeat)")
+lines += [f"- {w}" for w in writes] or ["- (none)"]
+if blocked:
+    lines.append("## Actions blocked by the harness")
+    lines += [f"- {b}" for b in blocked]
+lines.append("## Customer messages so far (verbatim, truncated)")
+lines += [f"- {r}" for r in requests] or ["- (none)"]
+if last_agent_text is not None and last_agent_text_idx &gt; last_write_idx:
+    lines.append("## Pending: last message the agent sent (may await the customer's confirmation)")
+    lines.append(f"- {_short(last_agent_text, 600)}")
+return "\n".join(lines)</pre>
+    <p class="lbl">The end of <code>build_memory_summary</code>: the layout of the memory that replaces the early turns.</p>
+  </div>
+
+  <div class="module">
+    <div class="file"><span>src/ecom_harness/trace.py</span><a href="https://github.com/Ala-Tang/ecom-agent-harness/blob/main/src/ecom_harness/trace.py">View on GitHub</a></div>
+    <p>One JSONL file per conversation, one event per line: customer messages, LLM calls with token and cache counts, tool calls and results, blocks, guardrail passes and compressions. The replay on page 1 is read from one of these files.</p>
+<pre data-file="src/ecom_harness/trace.py">def log(self, event: str, **fields: Any) -&gt; dict[str, Any]:
+    with self._lock:
+        self._seq += 1
+        record = {"seq": self._seq, "ts": round(time.time(), 3), "event": event, **fields}
+        self.events.append(record)
+        if self.path:
+            with self.path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        return record</pre>
+    <p class="lbl">One real line from the trace used on page 1 (line 25 of <code>runs/main_harness/traces/task77_079_6d8306.jsonl</code>, the <code>detail</code> field shortened):</p>
+<pre>{"seq": 25, "ts": 1796568406.449, "event": "block", "kind": "guardrail", "tool": "exchange_delivered_order_items", "args": {"order_id": "#W1671835", "item_ids": ["5081446110"], "new_item_ids": ["3399869890"], "payment_method_id": "paypal_6918118"}, "detail": "{\"error\": \"BLOCKED_BY_HARNESS\", \"rule\": \"confirm_before_write\", … }"}</pre>
+  </div>
+</div></section>
+
+<section id="measured"><div class="wrap">
+  <h2>What I measured</h2>
+  <p class="sub">τ²-bench retail, the 29 test tasks that are scored on the final database state only, 4 trials each, so 116 conversations per run. Claude Haiku 5.5 is both the agent and the simulated customer. Every run is random, because this model does not accept non-default sampling settings such as a fixed temperature.</p>
+
+  <h3 class="t">Writes that ran without customer confirmation</h3>
+  <div class="tablewrap"><table class="t">
+    <thead><tr><th>Run</th><th class="num">Writes executed</th><th class="num">Without confirmation</th><th class="num">Blocked by the guardrail</th></tr></thead>
+    <tbody>
+      <tr><td>Built-in agent (baseline)</td><td class="num">167</td><td class="num">5</td><td class="num">–</td></tr>
+      <tr class="hi"><td>Harness, full</td><td class="num">160</td><td class="num">0</td><td class="num">7</td></tr>
+      <tr><td>Harness, guardrail off</td><td class="num">162</td><td class="num">8</td><td class="num">–</td></tr>
+      <tr><td>Harness, compression off</td><td class="num">164</td><td class="num">0</td><td class="num">12</td></tr>
+    </tbody>
+  </table></div>
+  <p class="how">How: <code>scripts/policy_audit.py</code> replays every saved conversation offline with the guardrail's rule and checks each write that really ran. Each row is a separate run, so the rows do not contain the same conversations. Of the built-in agent's 5, one ran right after a customer message that began “Wait, …”, and in the other four the agent's summary left out the order ID or the zip code. Sources: <code>results/policy_audit.json</code>, <code>results/report.md</code>.</p>
+
+  <h3 class="t">Task success</h3>
+  <div class="bars">
+    <div class="bar"><span>Built-in agent · 88/116</span><div class="track"><div class="fill" style="width:75.9%"></div></div><span class="v">75.9%</span></div>
+    <div class="bar hi"><span>Harness, full · 86/116</span><div class="track"><div class="fill" style="width:74.1%"></div></div><span class="v">74.1%</span></div>
+    <div class="bar"><span>Guardrail off · 88/116</span><div class="track"><div class="fill" style="width:75.9%"></div></div><span class="v">75.9%</span></div>
+    <div class="bar"><span>Compression off · 83/116</span><div class="track"><div class="fill" style="width:71.6%"></div></div><span class="v">71.6%</span></div>
+  </div>
+  <p class="how">How: τ²-bench compares the final database with the reference solution's. Harness minus built-in agent, paired by task: −0.017, 95% CI [−0.11, +0.09] (bootstrap over tasks, 10,000 resamples). The interval crosses 0 for the full harness and for both ablations, so this data shows no effect on success in either direction. Sources: <code>results/summary.json</code>, <code>results/report.md</code>.</p>
+
+  <h3 class="t">Cross-model check</h3>
+  <div class="tablewrap"><table class="t">
+    <thead><tr><th>Agent</th><th>Customer</th><th class="num">Built-in: success</th><th class="num">Harness: success</th><th class="num">Built-in: unconfirmed / writes</th><th class="num">Harness: unconfirmed / writes</th><th class="num">Blocks</th></tr></thead>
+    <tbody>
+      <tr><td>Haiku 5.5</td><td>Haiku 5.5</td><td class="num">88/116</td><td class="num">86/116</td><td class="num">5 / 167</td><td class="num">0 / 160</td><td class="num">7</td></tr>
+      <tr><td>Sonnet 5.5</td><td>Haiku 5.5</td><td class="num">87/116</td><td class="num">87/116</td><td class="num">8 / 170</td><td class="num">0 / 173</td><td class="num">8</td></tr>
+      <tr><td>Haiku 5.5</td><td>Sonnet 5.5</td><td class="num">103/116</td><td class="num">107/116</td><td class="num">3 / 172</td><td class="num">0 / 175</td><td class="num">6</td></tr>
+      <tr><td>Sonnet 5.5</td><td>Sonnet 5.5</td><td class="num">108/116</td><td class="num">106/116</td><td class="num">6 / 179</td><td class="num">0 / 180</td><td class="num">9</td></tr>
+      <tr class="hi"><td>Total</td><td></td><td class="num"></td><td class="num"></td><td class="num">22 / 688</td><td class="num">0 / 688</td><td class="num">30</td></tr>
+    </tbody>
+  </table></div>
+  <p class="how">How: the same 29 tasks × 4 trials, built-in agent and full harness, with the agent and the customer each on Haiku 5.5 or Sonnet 5.5 (8 runs). The harness had no measurable effect on success in any of the four conditions: every paired 95% CI crosses 0. What did move success was the customer's model: with a Sonnet customer the built-in Haiku agent goes from 88 to 103 successes. Source: <code>results/cross_model.md</code>.</p>
+
+  <h3 class="t">Cost, mechanisms and failures</h3>
+  <div class="tablewrap"><table class="t">
+    <thead><tr><th>What</th><th>Result</th><th>How it was measured</th></tr></thead>
+    <tbody>
+      <tr><td>Cost of context compression</td><td>Agent cost per conversation $0.0026 → $0.0031. Cache writes per conversation 5,628 → 10,048 tokens.</td><td>Compression off vs on, from the token counts the API returned and public prices. The rewritten context misses the prompt cache. On the unrounded averages the rise is 17%; the README rounds the two costs first and says “about 19%”. <code>results/report.md</code>, <code>results/summary.json</code></td></tr>
+      <tr><td>How often each mechanism fired</td><td>Guardrail: 7 blocks in 6 conversations. Compression: 142 times in 72 conversations. Loop, budget and schema checks: 0. API retries: 0.</td><td>Counters in the full-harness run, 116 conversations. <code>results/report.md</code></td></tr>
+      <tr><td>Why tasks failed</td><td>Of 14 failed tasks, 8 trace to the simulated customer going off script, 6 to the agent, 0 to the harness.</td><td>I read one failed conversation per task by hand. The run had 30 failed conversations in total, so this covers 14 of them. <code>results/failure_analysis.md</code></td></tr>
+      <tr><td>Total spend</td><td>About $1.59 for the main experiment (464 conversations). About $25.15 for the 6 extra cross-model runs.</td><td>Estimated from token counts and public prices, not from a bill. <code>README.md</code></td></tr>
+    </tbody>
+  </table></div>
+</div></section>
+
+<section id="limits"><div class="wrap">
+  <h2>What did not work / limits</h2>
+  <p class="sub">Read the numbers above with these in mind.</p>
+  <ul class="limits">
+    <li><b>No measurable gain in task success.</b> The harness and the built-in agent cannot be told apart on success rate. With 29 tasks × 4 trials, differences of about ±0.05 cannot be detected.</li>
+    <li><b>The 5 and the 0 come from two separate runs.</b> The runs are random and the counts are small. The cross-model check repeats the pattern (22 of 688 against 0 of 688), but only on these tasks and these two models.</li>
+    <li><b>The rule is a heuristic, and it is stricter than the benchmark.</b> It matches keywords for “yes” and looks for the order ID in the agent's last message, so it can block wrongly or miss. Of the 4 built-in-agent conversations with an unconfirmed write, 2 still count as successes in τ²-bench.</li>
+    <li><b>Most blocks were about a missing order ID.</b> In the main run, 6 of the 7 blocks were like the replay on page 1: the customer had said yes, but the agent's message had not named the order. The 7th was a false block (next item). Counted from <code>runs/main_harness/traces</code>.</li>
+    <li><b>One false block, found during the evaluation.</b> The customer wrote <code>"No longer needed." Yes, cancel it.</code> and the leading “No” was read as a refusal. The fix and a regression test were added afterwards. The main-experiment success numbers come from the code before the fix; the audit and the 6 cross-model runs use the fixed rule.</li>
+    <li><b>Compression cost more and was not needed here.</b> The budget of 2,500 estimated tokens was set low on purpose so that compression would fire. Retail conversations fit in the model's context without it, and the rewritten context missed the prompt cache.</li>
+    <li><b>Four mechanisms never fired in real runs.</b> Loop detection, the call budget, schema validation and API retries fired 0 times. There is no data showing that they helped; only unit tests show that they work.</li>
+    <li><b>The simulated customer is noisy.</b> It caused more than half of the failures I read, and the 4 trials of one task often disagree.</li>
+    <li><b>Two models, one provider.</b> Only Haiku 5.5 and Sonnet 5.5 were tested, with extended thinking off. No model from another provider was tried.</li>
+  </ul>
+</div></section>
+</main>
+
+<footer class="site"><div class="wrap">Built by Tang Jiayi · <a href="https://github.com/Ala-Tang/ecom-agent-harness">Source on GitHub</a> · Numbers come from the result files in the repository.</div></footer>
+
+</body>
+</html>

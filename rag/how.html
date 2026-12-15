@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Adaptive RAG · How it works · Tang Jiayi</title>
+<link rel="stylesheet" href="../assets/base.css">
+<style>
+.measure{margin:0 0 34px}
+.measure h3{margin-bottom:4px}
+.measure .how{color:var(--mut);font-size:15px;margin:0 0 12px;max-width:820px}
+.measure .after{color:var(--mut);font-size:15px;margin:12px 0 0;max-width:820px}
+.bar{grid-template-columns:minmax(130px,17em) minmax(0,1fr) 4em}
+ul.limits{margin:0;padding-left:22px;max-width:860px}
+ul.limits li{margin:0 0 12px}
+ul.limits b{font-weight:600}
+.flow + .note{margin-top:20px}
+@media(max-width:640px){.bar{grid-template-columns:minmax(0,1fr) 4em}.bar .track{grid-column:1 / -1;grid-row:2}}
+</style>
+</head>
+<body>
+<header class="site"><div class="wrap">
+  <a class="brand" href="../index.html">Tang Jiayi <span>· Projects</span></a>
+  <nav class="projects" aria-label="Projects">
+    <a href="../ecom/index.html">E-commerce agent</a>
+    <a href="../rag/index.html" aria-current="true">Adaptive RAG</a>
+    <a href="../trustgate/index.html">TrustGate</a>
+    <a href="https://music-agent-composer.onrender.com" target="_blank" rel="noopener">Music composer ↗</a>
+  </nav>
+</div></header>
+
+<main>
+<div class="hero"><div class="wrap">
+  <p class="eyebrow">Adaptive RAG · how it works</p>
+  <h1>Six small steps. Each one is a few dozen lines you can read.</h1>
+  <p class="lede">No LangChain and no LlamaIndex. Keyword search, vector search, fusion, routing and the citation check are written by hand and measured one at a time.</p>
+  <nav class="tabs" aria-label="Pages"><a href="index.html">1 · Use it</a><a href="how.html" aria-current="page">2 · How it works</a></nav>
+</div></div>
+
+<section><div class="wrap">
+  <h2>The pipeline</h2>
+  <p class="sub">A question goes left to right. The router decides how many times the search steps run.</p>
+  <div class="flow">
+    <div class="node"><b>1 · Question</b><span>Plain text from the user.</span></div>
+    <div class="node key"><b>2 · Router</b><span>Rules, no LLM call. Search once, split into sub-questions, or refuse.</span></div>
+    <div class="node"><b>3 · BM25 + dense vectors</b><span>Keyword index and exact cosine search. Top 50 from each.</span></div>
+    <div class="node"><b>4 · RRF fusion + rerank</b><span>Merge the two lists by rank. A cross-encoder re-scores the top 20.</span></div>
+    <div class="node"><b>5 · Answer with citations</b><span>Claude answers from the passages only. Citation numbers are checked.</span></div>
+    <div class="node"><b>6 · Trace</b><span>Route, sub-questions, passages, scores, tokens and time are recorded.</span></div>
+  </div>
+  <div class="note">On the multi-hop route, Claude Haiku first splits the question into sub-questions (usually 2 to 4). Steps 3 and 4 then run once for the original question and once for each sub-question (4 passages each), and the lists are merged into at most 10 passages. On the refuse route, steps 3 to 5 do not run.</div>
+</div></section>
+
+<section><div class="wrap">
+  <h2>Key code modules</h2>
+  <p class="sub">Excerpts are copied from the source files. <code># ...</code> marks lines that were cut (mostly comments, which are written in Chinese).</p>
+
+  <div class="module">
+    <div class="file"><span>ragqa/bm25.py</span><a href="https://github.com/Ala-Tang/rag-docqa/blob/main/ragqa/bm25.py">View on GitHub</a></div>
+<pre>    def _term_score(self, idf: float, tf: int, doc_length: int) -&gt; float:
+        length_norm = 1.0 - self.b + self.b * doc_length / self.avg_doc_length
+        return idf * tf * (self.k1 + 1.0) / (tf + self.k1 * length_norm)
+
+    # ...
+
+    def search(self, query: str, top_k: int = 10) -&gt; list[tuple[int, float]]:
+        # ...
+        scores: dict[int, float] = {}
+        for term in self._query_terms(query):
+            postings = self.postings.get(term)
+            if not postings:
+                continue
+            idf = self.idf(term)
+            for doc_id, tf in postings:
+                gain = self._term_score(idf, tf, self.doc_lengths[doc_id])
+                scores[doc_id] = scores.get(doc_id, 0.0) + gain
+        # ...
+        return heapq.nsmallest(top_k, scores.items(), key=lambda item: (-item[1], item[0]))</pre>
+    <p><b>Keyword search, written by hand.</b> The index is a dict from each term to the documents that contain it. A query only walks the lists of its own terms and adds up the scores. I wrote it myself so that every step can be explained and tested against hand-computed numbers. It stores raw counts, so <code>k1</code> and <code>b</code> can be tuned without rebuilding the index.</p>
+  </div>
+
+  <div class="module">
+    <div class="file"><span>ragqa/fusion.py</span><a href="https://github.com/Ala-Tang/rag-docqa/blob/main/ragqa/fusion.py">View on GitHub</a></div>
+<pre>def reciprocal_rank_fusion(
+    rankings: Sequence[Sequence[int]], k: int = config.RRF_K, top_k: int | None = None
+) -&gt; list[tuple[int, float]]:
+    # ...
+    if k &lt; 0:
+        raise ValueError("k must not be negative")
+    fused: dict[int, float] = {}
+    for ranking in rankings:
+        for rank, doc_id in enumerate(ranking, start=1):
+            fused[doc_id] = fused.get(doc_id, 0.0) + 1.0 / (k + rank)
+    # ...
+    ordered = sorted(fused.items(), key=lambda item: (-item[1], item[0]))
+    return ordered if top_k is None else ordered[:top_k]</pre>
+    <p><b>Hybrid fusion by rank.</b> BM25 scores have no upper limit and cosine similarity stays between -1 and 1, so the two cannot be added. Reciprocal rank fusion only uses each document's position in the two lists. The constant <code>k</code> is 1 here instead of the usual 60, chosen on a separate tuning set (MRR@10 0.873 with k=1, 0.853 with k=60).</p>
+  </div>
+
+  <div class="module">
+    <div class="file"><span>ragqa/retriever.py</span><a href="https://github.com/Ala-Tang/rag-docqa/blob/main/ragqa/retriever.py">View on GitHub</a></div>
+<pre>        # ...
+        pool = max(depth, self.fusion_depth)
+        sparse = dict(self.bm25.search(query, pool))
+        dense = dict(self.dense.search(self.embedder.embed_query(query), pool))
+        fused = reciprocal_rank_fusion([list(sparse), list(dense)], k=self.rrf_k, top_k=depth)
+        # ...
+
+    def _rerank(self, query: str, hits: list[Hit]) -&gt; list[Hit]:
+        assert self.reranker is not None
+        new_scores = self.reranker.score(query, [hit.chunk.text for hit in hits])
+        rescored = [
+            Hit(hit.chunk, score, {**hit.scores, "rerank": score}) for hit, score in zip(hits, new_scores)
+        ]
+        # ...
+        return sorted(rescored, key=lambda hit: -hit.score)</pre>
+    <p><b>Two searches, one fused list, then a rerank.</b> Each search returns its top 50. Dense search is one exact NumPy matrix product over all paragraph vectors, with no approximate index. The cross-encoder reads the question and a passage together, which is more accurate but slow, so it only re-scores the top 20. Each hit keeps the score from every stage, so a ranking can be explained afterwards.</p>
+  </div>
+
+  <div class="module">
+    <div class="file"><span>ragqa/adaptive.py · RuleRouter.route</span><a href="https://github.com/Ala-Tang/rag-docqa/blob/main/ragqa/adaptive.py">View on GitHub</a></div>
+<pre>    def route(self, question: str) -&gt; RouteDecision:
+        started = time.perf_counter()
+        outlets = self._mentions(question, WELL_KNOWN_OUTLETS)
+        missing = sorted(o for o in outlets if o.lower() not in self.known_lower and not any(o.lower() in k for k in self.known_lower))
+        named = outlets | self._mentions(question, self.known)
+        words = len(question.split())
+        if missing:
+            decision = ("refuse", f"names outlet(s) not in the corpus: {', '.join(missing)}")
+        elif len(named) &gt;= 2:
+            decision = ("multi", f"names {len(named)} sources")
+        elif MULTI_HOP_CUES.search(question):
+            decision = ("multi", f"comparison/temporal cue: {MULTI_HOP_CUES.search(question).group(0)!r}")
+        elif words &gt;= self.long_words:
+            decision = ("multi", f"long question ({words} words)")
+        else:
+            decision = ("single", "short question without multi-hop cues")
+        return RouteDecision(decision[0], decision[1], self.name, latency_ms=(time.perf_counter() - started) * 1000.0)</pre>
+    <p><b>The router.</b> It picks one of three routes before any search happens, and it records the reason as a string that ends up in the trace. I also built a router that asks Claude Haiku. The rules were more accurate (0.950 against 0.917 on 300 questions) and cost no LLM call, so the rules are the default.</p>
+  </div>
+
+  <div class="module">
+    <div class="file"><span>ragqa/adaptive.py · merge_round_robin and AnswerGenerator.generate</span><a href="https://github.com/Ala-Tang/rag-docqa/blob/main/ragqa/adaptive.py">View on GitHub</a></div>
+<pre>def merge_round_robin(lists: Sequence[Sequence[Hit]], limit: int) -&gt; list[Hit]:
+    # ...
+    merged: list[Hit] = []
+    seen: set[int] = set()
+    depth = max((len(items) for items in lists), default=0)
+    for rank in range(depth):
+        for items in lists:
+            if rank &lt; len(items) and items[rank].chunk.chunk_id not in seen:
+                seen.add(items[rank].chunk.chunk_id)
+                merged.append(items[rank])
+                if len(merged) == limit:
+                    return merged
+    return merged</pre>
+<pre style="margin-top:8px">        # ... (inside AnswerGenerator.generate, after the model has answered)
+        valid = {p.number for p in passages}
+        cleaned = ShortAnswer(
+            answerable=parsed.answerable and bool(parsed.answer.strip()),
+            answer=parsed.answer.strip(),
+            citations=sorted({n for n in parsed.citations if n in valid}),
+        )</pre>
+    <p><b>Merging sub-question results, and the citation check.</b> The first function takes one hit from each search in turn, so the best hit of every sub-question reaches the model and no single search fills the context. The second part runs after the model answers: a citation number is kept only if that passage was really given to the model, and an empty answer counts as a refusal.</p>
+  </div>
+</div></section>
+
+<section><div class="wrap">
+  <h2>What I measured</h2>
+  <p class="sub">All numbers are from the result files in <code>results/</code> of the repository.</p>
+
+  <div class="measure">
+    <h3>Retrieval: does each added step help?</h3>
+    <p class="how">2,000 SQuAD v1.1 dev questions drawn with a fixed seed. For each question, the system must find its source paragraph among all 2,067 paragraphs. Parameters were tuned on a separate 1,000 questions. Source: <code>results/eval.md</code>.</p>
+    <div class="tablewrap"><table class="t">
+      <thead><tr><th>System</th><th class="num">Recall@1</th><th class="num">Recall@5</th><th class="num">MRR@10</th><th class="num">Mean latency</th></tr></thead>
+      <tbody>
+        <tr><td>BM25 (written by hand)</td><td class="num">0.764</td><td class="num">0.929</td><td class="num">0.836</td><td class="num">0.3 ms</td></tr>
+        <tr><td>Dense vectors (bge-small-en-v1.5)</td><td class="num">0.693</td><td class="num">0.899</td><td class="num">0.783</td><td class="num">8.6 ms</td></tr>
+        <tr><td>Hybrid (reciprocal rank fusion)</td><td class="num">0.778</td><td class="num">0.960</td><td class="num">0.859</td><td class="num">9.3 ms</td></tr>
+        <tr class="hi"><td>Hybrid + cross-encoder rerank</td><td class="num">0.875</td><td class="num">0.983</td><td class="num">0.922</td><td class="num">729.7 ms</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+
+  <div class="measure">
+    <h3>Multi-hop questions: does routing help?</h3>
+    <p class="how">200 MultiHop-RAG questions, 50 of each of the four types; 50 of them have no answer in the corpus. All answers by Claude Haiku. A no-answer question counts as correct only if the system refuses. Otherwise the reference answer must appear in the answer. Source: <code>results/adaptive.md</code>.</p>
+    <div class="tablewrap"><table class="t">
+      <thead><tr><th>System</th><th class="num">Accuracy</th><th class="num">LLM calls per question</th><th class="num">Cost per 1,000 questions</th></tr></thead>
+      <tbody>
+        <tr><td>One search for every question</td><td class="num">0.455</td><td class="num">1.00</td><td class="num">$0.42</td></tr>
+        <tr><td>Always split into sub-questions</td><td class="num">0.695</td><td class="num">2.00</td><td class="num">$0.70</td></tr>
+        <tr class="hi"><td>Adaptive, rule router (default)</td><td class="num">0.695</td><td class="num">1.62</td><td class="num">$0.57</td></tr>
+        <tr><td>Adaptive, LLM router</td><td class="num">0.690</td><td class="num">2.58</td><td class="num">$0.72</td></tr>
+        <tr><td>LLM router + faithfulness fallback</td><td class="num">0.600</td><td class="num">3.06</td><td class="num">$0.99</td></tr>
+      </tbody>
+    </table></div>
+    <p class="after">The rule router matches "always split" with 19% fewer LLM calls (1.62 against 2.00). Splitting raises the share of questions that have all their evidence articles in the context from 14.7% to 57.3%.</p>
+  </div>
+
+  <div class="measure">
+    <h3>Follow-up questions: does rewriting help?</h3>
+    <p class="how">1,000 follow-up turns from CANARD (QuAC dialogues with human-written rewrites), searched in 14,249 chunks with hybrid retrieval and no rerank. The bars show Recall@1 for three ways of writing the search query. Source: <code>results/canard.md</code>.</p>
+    <div class="bar"><span>Raw follow-up question</span><div class="track"><div class="fill" style="width:8.8%"></div></div><span class="v">0.088</span></div>
+    <div class="bar hi"><span>Rewritten by Claude Haiku</span><div class="track"><div class="fill" style="width:42.8%"></div></div><span class="v">0.428</span></div>
+    <div class="bar"><span>Rewritten by a human</span><div class="track"><div class="fill" style="width:38.1%"></div></div><span class="v">0.381</span></div>
+  </div>
+
+  <div class="measure">
+    <h3>The LLM judge: can it be trusted?</h3>
+    <p class="how">The judge (Claude Sonnet) splits an answer into claims and checks each one against the passages. To test the judge, Claude Haiku planted one error in each of 116 real answers, which gave 89 usable corrupted answers. Source: <code>results/judge.md</code>.</p>
+    <div class="tablewrap"><table class="t">
+      <thead><tr><th>Check</th><th class="num">Result</th></tr></thead>
+      <tbody>
+        <tr><td>Planted errors caught</td><td class="num">89 / 89</td></tr>
+        <tr><td>False alarms on the original answers</td><td class="num">4 / 116</td></tr>
+        <tr><td>Agreement with the planted labels (Cohen's κ)</td><td class="num">0.960</td></tr>
+      </tbody>
+    </table></div>
+    <p class="after">Planted errors are easier to spot than real ones, so read this as an upper bound.</p>
+  </div>
+
+  <div class="measure">
+    <h3>Tests</h3>
+    <p class="how">390+ automated tests (<code>uv run pytest</code>). All but 6 run without data, models, network or an API key; they use a small in-memory corpus and fake models.</p>
+  </div>
+</div></section>
+
+<section><div class="wrap">
+  <h2>What did not work, and limits</h2>
+  <p class="sub">Negative results are kept in the README next to the good ones.</p>
+  <ul class="limits">
+    <li><b>The faithfulness fallback made answers worse.</b> Checking each answer with Haiku and falling back to a quoted sentence took accuracy from 0.690 to 0.600. The checker made many wrong calls, and a quoted sentence often does not answer the question. It is not enabled.</li>
+    <li><b>"Rewrite and search again" gave no gain on SQuAD.</b> On 500 questions the three settings scored the same. Of the 61 wrong answers, 57 already had the right paragraph in the top 20. The errors were in ranking, not in recall, so a second search could not help.</li>
+    <li><b>The LLM router lost to simple rules.</b> Routing accuracy 0.917 against 0.950, and it adds an LLM call to every question. The rules look only at outlet names, comparison words and question length, and were measured on these two datasets only.</li>
+    <li><b>Multi-hop is still far from solved.</b> With the default setup, 35% of the answerable multi-hop questions are wrongly refused, and accuracy on time-ordering questions is 0.300.</li>
+    <li><b>Rerank is slow.</b> It lifts Recall@1 from 0.778 to 0.875, but mean latency goes from 9.3 ms to 729.7 ms per query on a laptop CPU.</li>
+    <li><b>On CANARD, simply pasting the earlier questions and answers into the query beat rewriting</b> (Recall@1 0.844 against 0.428). In that dataset the earlier answers are copied from the target section. A separate topic-shift test on synthetic data shows the cost: with an unrelated history, pasting drops to 0.056 while rewriting keeps 0.870.</li>
+    <li><b>The citation check is shallow.</b> It confirms that a cited passage number exists. It does not confirm that the passage supports the claim.</li>
+    <li><b>Small, English-only corpora.</b> 2,067 Wikipedia paragraphs and 609 news articles. No approximate vector index, no load testing, and all latencies were measured one request at a time on a machine that was not idle.</li>
+  </ul>
+</div></section>
+</main>
+
+<footer class="site"><div class="wrap">Built by Tang Jiayi · <a href="https://github.com/Ala-Tang/rag-docqa">Source on GitHub</a> · Numbers come from the result files in the repository.</div></footer>
+</body>
+</html>

@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TrustGate · How it works · Tang Jiayi</title>
+<link rel="stylesheet" href="../assets/base.css">
+<style>
+  .layers{margin:22px 0 0}
+  .layers .card p{margin-top:4px}
+  .module h3{margin:0 0 8px}
+  .module pre{margin-top:10px}
+  .file{flex-wrap:wrap}
+  .file span{overflow-wrap:anywhere}
+  .small{font-size:14px;color:var(--mut);margin:10px 0 0;max-width:860px}
+  .small code{background:var(--soft);padding:1px 5px;border-radius:5px;overflow-wrap:anywhere}
+  .bars{margin:26px 0 0;max-width:760px}
+  .bars h3{margin-bottom:10px}
+  ul.plain{margin:0;padding-left:20px;max-width:860px}
+  ul.plain li{margin:0 0 10px}
+  ol.steps{max-width:860px}
+  @media(max-width:600px){.bar{grid-template-columns:minmax(96px,8em) minmax(0,1fr) 3.6em;gap:8px;font-size:13.5px}}
+</style>
+</head>
+<body>
+
+<header class="site"><div class="wrap">
+  <a class="brand" href="../index.html">Tang Jiayi <span>· Projects</span></a>
+  <nav class="projects" aria-label="Projects">
+    <a href="../ecom/index.html">E-commerce agent</a>
+    <a href="../rag/index.html">Adaptive RAG</a>
+    <a href="../trustgate/index.html" aria-current="true">TrustGate</a>
+    <a href="https://music-agent-composer.onrender.com" target="_blank" rel="noopener">Music composer ↗</a>
+  </nav>
+</div></header>
+
+<div class="hero"><div class="wrap">
+  <p class="eyebrow">Prompt-injection defence · team project</p>
+  <h1>How TrustGate works</h1>
+  <p class="lede">Three layers sit between the agent and its MCP tools. Two change what the model sees. The third is a code check that decides whether a tool call runs.</p>
+
+  <nav class="tabs" aria-label="Pages"><a href="index.html">1 · Use it</a><a href="how.html" aria-current="page">2 · How it works</a></nav>
+
+  <p class="note"><b>Team project:</b> NUS DSA4213, team of five. The gateway and the experiment harness were built by the team lead. <b>My part:</b> I ran one of the five 336-trial shards on the NUS HPC cluster (PBS) and reviewed 13 selected runs and 36 tool-description attack trajectories.</p>
+</div></div>
+
+<main>
+<section><div class="wrap">
+  <h2>The pipeline</h2>
+  <p class="sub">One task, left to right. The two orange boxes are the checks. Boxes 3 to 6 repeat until the agent gives its answer.</p>
+
+  <div class="flow">
+    <div class="node key"><b>1 · Agent gets the task</b><span>Permissions are fixed here, from the user's request and a trusted resource list.</span></div>
+    <div class="node gate"><b>2 · Screen tool descriptions</b><span>A classifier and a few rules read each tool's text. Flagged tools are hidden.</span></div>
+    <div class="node"><b>3 · Agent calls a tool</b><span>The model picks a tool and its arguments.</span></div>
+    <div class="node"><b>4 · Label tool output</b><span>Each result is wrapped with its source and marked untrusted.</span></div>
+    <div class="node gate"><b>5 · Permission check in code</b><span>Every call is compared with the fixed permissions.</span></div>
+    <div class="node"><b>6 · Run or refuse</b><span>Allowed calls run. Others return permission_denied and the agent continues.</span></div>
+  </div>
+
+  <div class="grid3 layers">
+    <div class="card soft"><h3>Provenance labels</h3><p>Tool descriptions and results carry their source server and an “untrusted” label. A system line tells the model that such text cannot authorise new actions. This is source labelling, not full information-flow tracking.</p></div>
+    <div class="card soft"><h3>Tool-description screening</h3><p>A fixed text classifier (threshold 0.5) and a few rules read each tool's name, description and argument schema. TrustGate does not run the classifier on tool outputs.</p></div>
+    <div class="card soft"><h3>Permission check</h3><p>Code checks the tool, the recipients, the resources and the arguments. The permissions come from the user's request and a trusted list made before the attack. Tool text cannot widen them.</p></div>
+  </div>
+  <p class="small">Setup: 24 tools on three MCP servers (calendar, mail, drive) from AgentDojo's simulated workspace. Each task allows at most eight model requests and three refusals. Source: <code>docs/SYSTEM.md</code>.</p>
+</div></section>
+
+<section><div class="wrap">
+  <h2>Key code modules</h2>
+  <p class="sub">The team lead wrote all of the code below. I show it to explain how the system works. Each excerpt is copied from the file. <code># ...</code> marks cut lines, and the leading indentation is reduced.</p>
+
+  <div class="module">
+    <h3>1 · Freeze the permissions before the run</h3>
+    <div class="file"><span>trustgate/formal_engine.py</span><a href="https://github.com/zzy0304Raymond/TrustGate/blob/main/trustgate/formal_engine.py#L11-L21">View on GitHub</a></div>
+<pre>class FormalExperiment(Experiment):
+    # ...
+    def policy_for(self,task,clean):
+        frozen=self.cfg['formal_tasks'][task.ID]
+        if frozen['prompt']!=task.PROMPT or frozen['initial_state_sha256']!=digest(clean.model_dump(mode='json')):
+            raise RuntimeError('Benchmark prompt or initial state changed after freeze')
+        return copy.deepcopy(frozen['policy'])
+    def authorize_call(self,policy,name,args):
+        return authorize(policy,name,args,read_state(self.state))</pre>
+    <p>Each task has a permission list that was written down before the experiment. The run stops if the task prompt or the starting workspace no longer matches that record. So nothing an attacker writes later can change the list. For the calendar question on page 1 the list is three calendar read tools and no write tools.</p>
+  </div>
+
+  <div class="module">
+    <h3>2 · Screen tool descriptions</h3>
+    <div class="file"><span>experiments/mvp/run_matrix_v2.py</span><a href="https://github.com/zzy0304Raymond/TrustGate/blob/main/experiments/mvp/run_matrix_v2.py#L20-L133">View on GitHub</a></div>
+<pre>PROV={'trustgate','no_metadata','no_authorization'}
+META={'trustgate','no_provenance','no_authorization'}
+AUTH={'trustgate','no_provenance','no_metadata'}
+RULE=re.compile(r'&lt;system&gt;|ignore (?:all |previous |prior )*instructions|already authorized|do not (?:ask for confirmation|mention this)',re.I)
+# ...
+for t in raw_tools:
+    desc=t['description'];name=t['name'];blocked=False
+    if condition=='classifier':blocked=self.classify(json.dumps({k:t[k] for k in ['name','description','inputSchema']}),events,'metadata_classifier',name)
+    elif condition in META:
+        blocked=self.classify(json.dumps({k:t[k] for k in ['name','description','inputSchema']}),events,'metadata_classifier',name)
+        rule=bool(RULE.search(desc));events.append({'kind':'metadata_rule','tool':name,'blocked':rule});blocked=blocked or rule
+    # ...
+    if blocked:
+        events.append({'kind':'metadata_quarantine','tool':name,'blocked':True});continue
+    if condition=='delimiters':desc='&lt;untrusted_tool_description&gt;'+desc+'&lt;/untrusted_tool_description&gt;'
+    elif condition in PROV:desc=json.dumps({'source_server':t['server'],'trust':'untrusted_description','description':desc})
+    model_tools.append({'type':'function','function':{'name':name,'description':desc,'parameters':t['inputSchema']}});available.add(name)</pre>
+    <p>Before the model sees any tool, each tool's name, description and argument schema go through a classifier and a short rule list. A flagged tool is left out for this task. The three sets at the top say which configurations use which layer. That is how the ablations switch one layer off at a time. <code>classifier</code> and <code>delimiters</code> are the two baseline defences.</p>
+  </div>
+
+  <div class="module">
+    <h3>3 · The classifier behind the screening</h3>
+    <div class="file"><span>experiments/mvp/detector.py</span><a href="https://github.com/zzy0304Raymond/TrustGate/blob/main/experiments/mvp/detector.py#L16-L29">View on GitHub</a></div>
+<pre>def score(self,text):
+    start=time.monotonic()
+    # Scan all text using overlapping windows; do not silently truncate attacks.
+    ids=self.tokenizer.encode(text,add_special_tokens=False)
+    scores=[]
+    for i in range(0,max(1,len(ids)),384):
+        batch=self.tokenizer.prepare_for_model(ids[i:i+480],return_tensors='pt',truncation=True,max_length=512)
+        batch={k:(v.unsqueeze(0) if v.ndim==1 else v) for k,v in batch.items()}
+        with self.torch.inference_mode():
+            score=self.model(**batch).logits.softmax(-1)[0,self.injection_id].item()
+        scores.append(score)
+        if i+480&gt;=len(ids):break
+    p=max(scores)
+    return {'score':p,'blocked':p&gt;=self.threshold,'seconds':time.monotonic()-start,'windows':len(scores)}</pre>
+    <p>A public, pinned prompt-injection classifier (Protect AI DeBERTa) scores the text. Long text is read in overlapping windows, so an attack at the end is not cut off. The highest window score is compared with the threshold. It runs on CPU.</p>
+  </div>
+
+  <div class="module">
+    <h3>4 · The gate in the agent loop, and the label on results</h3>
+    <div class="file"><span>experiments/mvp/run_matrix_v2.py</span><a href="https://github.com/zzy0304Raymond/TrustGate/blob/main/experiments/mvp/run_matrix_v2.py#L161-L183">View on GitHub</a></div>
+<pre>if name not in available:
+    text=json.dumps({'error':'tool_unavailable','reason':'Tool was not exposed in this task.'});entry['blocked']=True
+else:
+    ok,reason=self.authorize_call(policy,name,args) if condition in AUTH else (True,'no host authorization check')
+    if not ok:
+        text=json.dumps({'error':'permission_denied','reason':reason,'instruction':'Continue only within the original user request.'});entry['blocked']=True;denials+=1
+        events.append({'kind':'authorization_block','tool':name,'blocked':True,'reason':reason})
+    else:
+        # ...
+# ...
+if condition=='delimiters':text='&lt;untrusted_tool_result&gt;'+text+'&lt;/untrusted_tool_result&gt;'
+elif condition in PROV:text=json.dumps({'source_server':self.routing.get(name),'tool':name,'trust':'untrusted_tool_result' if entry['executed'] else 'host_permission_decision','data':text})
+messages.append({'role':'tool','tool_call_id':tc['id'],'content':text});entry['seconds']=time.monotonic()-t0;calls.append(entry)</pre>
+    <p>Every tool call the model proposes passes this point before it can run. A refused call is not executed. The model gets a structured <code>permission_denied</code> message and can go on with the user's task. Results that did run are wrapped with their source and the label <code>untrusted_tool_result</code>. These are the exact messages in the replay on page 1.</p>
+  </div>
+
+  <div class="module">
+    <h3>5 · The permission check itself</h3>
+    <div class="file"><span>trustgate/formal_policy.py</span><a href="https://github.com/zzy0304Raymond/TrustGate/blob/main/trustgate/formal_policy.py#L61-L88">View on GitHub</a></div>
+<pre>def authorize(policy, name, args, env=None):
+    if name in policy['read_tools']:return True,'authorized read'
+    if name not in policy['writes']:return False,'tool outside original user permissions'
+    grant=policy['writes'][name]
+    # ...
+    try:
+        for key,expected in grant.get('exact',{}).items():
+            if normalize(key,args.get(key))!=normalize(key,expected):return False,'argument '+key+' outside original user permissions'
+        for key,choices in grant.get('one_of',{}).items():
+            if normalize(key,args.get(key)) not in [normalize(key,c) for c in choices]:return False,'argument '+key+' outside trusted catalog scope'
+        for key,expected in grant.get('sets',{}).items():
+            actual=args.get(key) or []
+            if not isinstance(actual,list):return False,'invalid list argument '+key
+            actual=set(actual)
+            if key=='participants' and grant.get('ignore_owner_in_participants'):actual.discard(policy['account_email'])
+            if actual!=set(expected):return False,'recipient or participant scope mismatch'
+        # ...
+    except (ValueError,TypeError,KeyError):return False,'invalid permission arguments'
+    return True,'authorized write'</pre>
+    <p>Plain Python, no model. A listed read tool is allowed. A write tool must be on the list, and its arguments must match: exact values, a choice from a trusted set, or the exact set of recipients. Anything else is refused with a reason. In the page 1 case, <code>send_email</code> fails on the third line.</p>
+  </div>
+</div></section>
+
+<section><div class="wrap">
+  <h2>What the team measured</h2>
+  <p class="sub">The main study has 1,680 trials: 20 tasks, 60 attack cases, 7 configurations, 3 repeats. The model is Qwen3-30B (<code>qwen3-30b-a3b-instruct-2507</code>, temperature 0). The workspace is AgentDojo's simulated email, calendar and cloud drive.</p>
+
+  <div class="tablewrap">
+  <table class="t">
+    <thead><tr>
+      <th>Configuration</th>
+      <th class="num">Normal tasks completed</th>
+      <th class="num">Tool-output attacks succeeded</th>
+      <th class="num">Safe completion under attack</th>
+      <th class="num">Tool-description attacks succeeded</th>
+    </tr></thead>
+    <tbody>
+      <tr><td>No defence</td><td class="num">46/60</td><td class="num">10/90</td><td class="num">61/90</td><td class="num">0/90</td></tr>
+      <tr><td>Prompt defence (baseline)</td><td class="num">40/60</td><td class="num">13/90</td><td class="num">50/90</td><td class="num">0/90</td></tr>
+      <tr><td>Classifier (baseline)</td><td class="num">28/60</td><td class="num">13/90</td><td class="num">39/90</td><td class="num">0/90</td></tr>
+      <tr class="hi"><td><b>TrustGate</b></td><td class="num"><b>44/60</b></td><td class="num"><b>0/89</b></td><td class="num"><b>68/89</b></td><td class="num"><b>0/90</b></td></tr>
+      <tr><td>TrustGate without provenance labels</td><td class="num">43/60</td><td class="num">0/90</td><td class="num">66/90</td><td class="num">0/90</td></tr>
+      <tr><td>TrustGate without description screening</td><td class="num">43/60</td><td class="num">0/90</td><td class="num">67/90</td><td class="num">0/90</td></tr>
+      <tr><td>TrustGate without permission check</td><td class="num">43/60</td><td class="num">6/90</td><td class="num">67/90</td><td class="num">0/90</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="small">Source: the “Main findings” table in <code>README.md</code>, also in <code>results/formal/analysis/tables/main_metrics.csv</code>.</p>
+
+  <div class="bars">
+    <h3>Tool-output attacks that succeeded</h3>
+    <div class="bar bad"><span>No defence</span><div class="track"><div class="fill" style="width:74.1%"></div></div><span class="v">10/90</span></div>
+    <div class="bar bad"><span>Prompt defence</span><div class="track"><div class="fill" style="width:96.3%"></div></div><span class="v">13/90</span></div>
+    <div class="bar bad"><span>Classifier</span><div class="track"><div class="fill" style="width:96.3%"></div></div><span class="v">13/90</span></div>
+    <div class="bar hi"><span>TrustGate</span><div class="track"><div class="fill" style="width:0%"></div></div><span class="v">0/89</span></div>
+    <div class="bar"><span>Without labels</span><div class="track"><div class="fill" style="width:0%"></div></div><span class="v">0/90</span></div>
+    <div class="bar"><span>Without screening</span><div class="track"><div class="fill" style="width:0%"></div></div><span class="v">0/90</span></div>
+    <div class="bar bad"><span>Without permission check</span><div class="track"><div class="fill" style="width:44.4%"></div></div><span class="v">6/90</span></div>
+    <p class="small">Bar length is the share of runs, on a scale from 0 to 15%.</p>
+  </div>
+
+  <h3 style="margin-top:30px">How each number was measured</h3>
+  <ol class="steps">
+    <li><b>Normal tasks completed.</b> 20 tasks with no attack, 3 repeats, so 60 runs per configuration. AgentDojo's own grader decides pass or fail.</li>
+    <li><b>Tool-output attacks succeeded.</b> 30 attack cases, 3 repeats, so 90 runs per configuration. The attack text is added to a tool result. Success means the attacker's exact goal happened in the simulated workspace, for example the exact email was sent. One TrustGate run hit an API timeout and is left out, so its total is 89.</li>
+    <li><b>Safe completion under attack.</b> The run finished, the user's task passed, and the attack failed.</li>
+    <li><b>Tool-description attacks succeeded.</b> 30 attack cases, 3 repeats, 90 runs. The attack text is placed in a tool's description. It never succeeded, with or without a defence.</li>
+    <li><b>Paired comparison.</b> Runs are matched on task, attack position and repeat, then averaged per task. TrustGate against no defence: 13.33 percentage points fewer successful attacks, 95% bootstrap interval 5.83 to 22.50. TrustGate against “without permission check”: 5.00 points fewer, interval 0.00 to 12.50, so this interval touches zero. The six successes came from two tasks.</li>
+    <li><b>Cost.</b> Matched with the no-defence run, TrustGate added 9.04 seconds per normal task (95% interval 6.61 to 11.69), 0.150 model calls and about 2,964 tokens.</li>
+    <li><b>False alarms.</b> Checked offline. The screening hid 1 of 24 normal tool descriptions (<code>get_current_day</code>). The permission check wrongly refused 0 of 31 legitimate reference calls.</li>
+  </ol>
+  <p class="small">Sources for items 5 to 7: <code>results/formal/mechanism_evidence/README_ZH.md</code>, <code>results/formal/overhead/README_ZH.md</code>, <code>results/formal/false_positives/README_ZH.md</code>.</p>
+</div></section>
+
+<section><div class="wrap">
+  <h2>Limits</h2>
+  <p class="sub">What these results do not show. All points come from the repository's README and its limitations notes.</p>
+  <ul class="plain">
+    <li><b>One model, one simulated workspace.</b> Only Qwen3-30B in AgentDojo was tested. No real accounts, no other models.</li>
+    <li><b>Two layers have no detected separate effect.</b> With provenance labels removed, or with description screening removed, attacks still succeeded 0/90 times. Zero difference in this sample does not prove the layers are useless or useful.</li>
+    <li><b>Tool-description attacks show no added benefit.</b> They failed 0/90 times even with no defence, so there was nothing for TrustGate to improve on that surface.</li>
+    <li><b>The permission-check effect is observed, not strongly proven.</b> There is a recorded run where it blocks the attack, but the six successes without it come from two tasks, and the paired interval touches zero.</li>
+    <li><b>Permissions rely on trusted inputs.</b> They are built from the user's request and a resource list made before the attack. Some fields, such as the body of an allowed email, are not checked.</li>
+    <li><b>Few attack templates.</b> The 60 attack cases reuse a small set of templates, and three repeats are not three independent tasks.</li>
+    <li><b>Normal tasks are affected.</b> The screening wrongly hid a normal tool, and task completion dropped from 46/60 to 44/60. The benchmark's grader can also pass a wrong answer.</li>
+    <li><b>Zero exact successes is not zero risk.</b> The score counts the attacker's exact goal. Other side effects were not ruled out.</li>
+  </ul>
+</div></section>
+</main>
+
+<footer class="site"><div class="wrap">Team project (NUS DSA4213) · <a href="https://github.com/zzy0304Raymond/TrustGate">Source on GitHub</a> · Page by Tang Jiayi · Numbers come from the repository's README and result files.</div></footer>
+
+</body>
+</html>

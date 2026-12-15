@@ -1,0 +1,12 @@
+# Render Blueprint: one free static site, no build step.
+services:
+  - type: web
+    name: jiayi-agent-demos
+    runtime: static
+    buildCommand: echo "static site, nothing to build"
+    staticPublishPath: .
+    pullRequestPreviewsEnabled: false
+    headers:
+      - path: /*
+        name: Cache-Control
+        value: public, max-age=300
